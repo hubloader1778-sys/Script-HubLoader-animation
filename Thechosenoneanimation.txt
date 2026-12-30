@@ -1,0 +1,1009 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+local StarterGui = game:GetService("StarterGui")
+local Debris = game:GetService("Debris")
+local Lighting = game:GetService("Lighting")
+local ContentProvider = game:GetService("ContentProvider")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+if shared.HubFlyUnload then
+	pcall(shared.HubFlyUnload)
+end
+
+local FLY_SPEED = 60
+local SOUNDS = {
+	APPEAR = { id = "rbxassetid://12222095", volume = 1, speed = 0.9 },
+	IMPACT = { id = "rbxassetid://55224766", volume = 1, speed = 1 },
+	CHARGE = { id = "rbxassetid://12222200", volume = 1, speed = 0.7 },
+	TAKEOFF = { id = "rbxassetid://12222065", volume = 1, speed = 1 },
+	FLY = { id = "rbxasset://sounds/action_falling.mp3", volume = 0.5, speed = 1 },
+	LAND = { id = "rbxassetid://12221984", volume = 1, speed = 0.8 },
+	LASER = { id = "rbxassetid://3820883381", volume = 0.8, speed = 0.8 },
+}
+local V = Vector3.new
+local RED = Color3.fromRGB(255, 30, 30)
+local ORANGE = Color3.fromRGB(255, 140, 30)
+local alive = true
+local connections = {}
+local state = nil
+local gui = nil
+local crosshair = nil
+local ashes = {}
+local corpses = {}
+
+local function connect(signal, callback)
+	local connection = signal:Connect(callback)
+	table.insert(connections, connection)
+	return connection
+end
+
+local function notify(message)
+	for _ = 1, 10 do
+		local ok = pcall(function()
+			StarterGui:SetCore("SendNotification", { Title = "HubLoader", Text = message, Duration = 5 })
+		end)
+		if ok then
+			break
+		end
+		task.wait(0.3)
+	end
+end
+
+local function limb(px, py, pz, ay)
+	return function(rx, ry, rz, ox, oy, oz)
+		return CFrame.new(px + (ox or 0), py + (oy or 0), pz + (oz or 0))
+			* CFrame.Angles(math.rad(rx), math.rad(ry), math.rad(rz))
+			* CFrame.new(0, -ay, 0)
+	end
+end
+
+local head = limb(0, 1, 0, -0.5)
+local rightArm = limb(1.5, 0.5, 0, 0.5)
+local leftArm = limb(-1.5, 0.5, 0, 0.5)
+local rightLeg = limb(0.5, -1, 0, 1)
+local leftLeg = limb(-0.5, -1, 0, 1)
+
+local function torso(y, rx)
+	return CFrame.new(0, y, 0) * CFrame.Angles(math.rad(rx), 0, 0)
+end
+
+local POSES = {
+	stand = {
+		Torso = torso(0, 0), Head = head(0, 0, 0),
+		RightArm = rightArm(0, 0, 4), LeftArm = leftArm(0, 0, -4),
+		RightLeg = rightLeg(0, 0, 0), LeftLeg = leftLeg(0, 0, 0),
+	},
+	hover = {
+		Torso = torso(0, 4), Head = head(-6, 0, 0),
+		RightArm = rightArm(8, 0, 22), LeftArm = leftArm(8, 0, -22),
+		RightLeg = rightLeg(-4, 0, 2), LeftLeg = leftLeg(-16, 0, -2, 0, 0.6, -0.45),
+	},
+	charge = {
+		Torso = torso(-0.5, -12), Head = head(-20, 0, 0),
+		RightArm = rightArm(60, 0, -16), LeftArm = leftArm(60, 0, 16),
+		RightLeg = rightLeg(26, 0, 3, 0, 0.45, -0.35), LeftLeg = leftLeg(-4, 0, -3, 0, 0.5, 0.15),
+	},
+	push = {
+		Torso = torso(0.1, 8), Head = head(-18, 0, 0),
+		RightArm = rightArm(-10, 0, 24), LeftArm = leftArm(-10, 0, -24),
+		RightLeg = rightLeg(-10, 0, 2), LeftLeg = leftLeg(-12, 0, -2, 0, 0.7, -0.5),
+	},
+}
+
+do
+	local body = CFrame.new(0, -1.45, 0) * CFrame.Angles(math.rad(-22), 0, math.rad(12))
+	local inverse = body:Inverse()
+	local shoulder = body * V(-1.5, 0.5, 0)
+	local hip = body * V(-0.5, -1, 0)
+	local function kneel(headPitch)
+		return {
+			Torso = body,
+			Head = head(headPitch, 0, 0),
+			RightArm = rightArm(-38, 0, 40),
+			LeftArm = inverse * (CFrame.new(shoulder) * CFrame.Angles(math.rad(12), 0, math.rad(-6)) * CFrame.new(0, -0.5, 0)),
+			RightLeg = inverse * CFrame.new(0.55, -2, -0.8),
+			LeftLeg = inverse * (CFrame.new(hip) * CFrame.Angles(math.rad(-88), 0, 0) * CFrame.new(0, -1, 0)),
+		}
+	end
+	POSES.kneel = kneel(-28)
+	POSES.rise = kneel(24)
+end
+
+local function hoverPose(pitch)
+	local pose = table.clone(POSES.hover)
+	local sway = math.sin(os.clock() * 2.5)
+	pose.Torso = torso(0, 4 + pitch * 0.35)
+	pose.Head = head(-6 + pitch * 0.65, 0, 0)
+	pose.LeftLeg = leftLeg(-16 + sway * 3, 0, -2, 0, 0.6, -0.45)
+	return pose
+end
+
+local function diveTilt(pitch)
+	return math.clamp(-78 + pitch, -168, 12)
+end
+
+local function divePose(pitch)
+	return {
+		Torso = torso(0, diveTilt(pitch)),
+		Head = head(62, 0, 0),
+		RightArm = rightArm(-14, 0, 14), LeftArm = leftArm(-14, 0, -14),
+		RightLeg = rightLeg(-2, 0, 2), LeftLeg = leftLeg(-12, 0, -2, 0, 0.45, -0.25),
+	}
+end
+
+local function laserPose(base, pitch)
+	return {
+		Torso = base.Torso,
+		Head = head(pitch, 0, 0),
+		RightArm = rightArm(-8, 0, 16),
+		LeftArm = leftArm(-8, 0, -16),
+		RightLeg = base.RightLeg,
+		LeftLeg = base.LeftLeg,
+	}
+end
+
+local function part(parent, color, size)
+	local p = Instance.new("Part")
+	p.Anchored = true
+	p.CanCollide = false
+	p.CanTouch = false
+	p.CanQuery = false
+	p.CastShadow = false
+	p.Material = Enum.Material.Neon
+	p.Color = color
+	p.Size = size
+	p.Transparency = 1
+	p.Parent = parent
+	return p
+end
+
+local function emitter(parent, texture, from, to, size, lifetime, speed, rate)
+	local e = Instance.new("ParticleEmitter")
+	e.Texture = texture
+	e.Color = ColorSequence.new(from, to)
+	e.Size = NumberSequence.new(size, size * 0.15)
+	e.Transparency = NumberSequence.new(0.05, 1)
+	e.Lifetime = NumberRange.new(lifetime * 0.6, lifetime)
+	e.Speed = NumberRange.new(speed * 0.7, speed)
+	e.LightEmission = 1
+	e.LightInfluence = 0
+	e.Rate = rate
+	e.Enabled = false
+	e.Parent = parent
+	return e
+end
+
+local FIRE = "rbxasset://textures/particles/fire_main.dds"
+local SPARK = "rbxasset://textures/particles/sparkles_main.dds"
+local SMOKE = "rbxasset://textures/particles/smoke_main.dds"
+
+local function light(parent, color, range, brightness)
+	local l = Instance.new("PointLight")
+	l.Color = color
+	l.Range = range
+	l.Brightness = brightness
+	l.Enabled = false
+	l.Parent = parent
+	return l
+end
+
+local function play(s, name, looped)
+	local spec = SOUNDS[name]
+	local sound = Instance.new("Sound")
+	sound.SoundId = spec.id
+	sound.Volume = spec.volume
+	sound.PlaybackSpeed = spec.speed
+	sound.Looped = looped or false
+	sound.Parent = s.folder
+	sound:Play()
+	if not looped then
+		Debris:AddItem(sound, 8)
+	end
+	return sound
+end
+
+local function stopSound(s, key)
+	if s[key] then
+		s[key]:Destroy()
+		s[key] = nil
+	end
+end
+
+task.spawn(function()
+	local list = {}
+	for _, spec in pairs(SOUNDS) do
+		local sound = Instance.new("Sound")
+		sound.SoundId = spec.id
+		table.insert(list, sound)
+	end
+	pcall(function()
+		ContentProvider:PreloadAsync(list)
+	end)
+end)
+
+local function thruster(arm, folder)
+	local top = Instance.new("Attachment")
+	top.Position = V(0, -1.05, 0)
+	top.Parent = arm
+	local tip = Instance.new("Attachment")
+	tip.Position = V(0, -4.2, 0)
+	tip.Parent = arm
+	local white = Color3.fromRGB(255, 245, 190)
+	local yellow = Color3.fromRGB(255, 170, 30)
+	local red = Color3.fromRGB(230, 40, 0)
+	local core = emitter(top, FIRE, white, yellow, 1.1, 0.22, 22, 260)
+	core.EmissionDirection = Enum.NormalId.Bottom
+	core.SpreadAngle = Vector2.new(6, 6)
+	local outer = emitter(top, FIRE, yellow, red, 2.1, 0.42, 20, 220)
+	outer.EmissionDirection = Enum.NormalId.Bottom
+	outer.SpreadAngle = Vector2.new(14, 14)
+	local embers = emitter(top, SPARK, yellow, red, 0.45, 0.7, 16, 50)
+	embers.EmissionDirection = Enum.NormalId.Bottom
+	embers.SpreadAngle = Vector2.new(30, 30)
+	local jet = Instance.new("Beam")
+	jet.Attachment0 = top
+	jet.Attachment1 = tip
+	jet.Texture = FIRE
+	jet.TextureSpeed = 4
+	jet.TextureLength = 2
+	jet.Color = ColorSequence.new(white, red)
+	jet.Transparency = NumberSequence.new(0, 1)
+	jet.Width0 = 1.3
+	jet.Width1 = 0.3
+	jet.LightEmission = 1
+	jet.LightInfluence = 0
+	jet.FaceCamera = true
+	jet.Enabled = false
+	jet.Parent = arm
+	local ball = part(folder, ORANGE, V(0.2, 0.2, 0.2))
+	ball.Shape = Enum.PartType.Ball
+	return {
+		arm = arm,
+		ball = ball,
+		attachments = { top, tip },
+		jet = jet,
+		flames = { core, outer, embers },
+		spark = emitter(ball, FIRE, white, red, 1.2, 0.3, 3, 120),
+		light = light(ball, ORANGE, 16, 3),
+	}
+end
+
+local function setThrusters(s, on)
+	for _, t in ipairs(s.thrusters) do
+		for _, e in ipairs(t.flames) do
+			e.Enabled = on
+		end
+		t.jet.Enabled = on
+		t.light.Enabled = on
+	end
+end
+
+local function burst(position, texture, from, to, size, speed, amount)
+	local attachment = Instance.new("Attachment")
+	attachment.Parent = Workspace.Terrain
+	attachment.WorldPosition = position
+	local e = emitter(attachment, texture, from, to, size, 1, speed, 0)
+	e.SpreadAngle = Vector2.new(180, 180)
+	e.Drag = 4
+	e.Enabled = true
+	e:Emit(amount)
+	Debris:AddItem(attachment, 1.5)
+end
+
+local function dust(position)
+	local gray = Color3.fromRGB(170, 160, 150)
+	burst(position, SMOKE, gray, gray, 3, 24, 30)
+	burst(position, FIRE, Color3.fromRGB(255, 220, 100), Color3.fromRGB(230, 50, 0), 2, 20, 35)
+end
+
+local function filter(s)
+	local list = { s.character, s.folder }
+	for model in pairs(ashes) do
+		table.insert(list, model)
+	end
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = list
+	return params
+end
+
+local function restore(model)
+	local record = ashes[model]
+	ashes[model] = nil
+	if record.corpse then
+		corpses[record.corpse] = nil
+		record.corpse:Destroy()
+	end
+	for object, original in pairs(record.saved) do
+		object.Transparency = original
+	end
+	if record.humanoid and record.display then
+		record.humanoid.DisplayDistanceType = record.display
+	end
+end
+
+local function makeCorpse(model)
+	local archivable = model.Archivable
+	model.Archivable = true
+	local corpse = model:Clone()
+	model.Archivable = archivable
+	if not corpse then
+		return nil
+	end
+	for _, d in ipairs(corpse:GetDescendants()) do
+		if d:IsA("LuaSourceContainer") or d:IsA("Motor6D") or d.Name == "HumanoidRootPart" then
+			d:Destroy()
+		end
+	end
+	corpses[corpse] = true
+	corpse.Parent = Workspace
+	for _, d in ipairs(corpse:GetDescendants()) do
+		if d:IsA("BasePart") then
+			local limbPart = d.Parent == corpse
+			d.Anchored = false
+			d.CanCollide = limbPart
+			d.CanQuery = false
+			d.CanTouch = false
+			d.Massless = not limbPart
+			if limbPart then
+				d.AssemblyLinearVelocity = V(math.random(-7, 7), math.random(6, 14), math.random(-7, 7))
+			end
+		end
+	end
+	local humanoid = corpse:FindFirstChildOfClass("Humanoid")
+	if humanoid then
+		humanoid.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+		humanoid.HealthDisplayType = Enum.HumanoidHealthDisplayType.AlwaysOff
+		humanoid.Health = 0
+	end
+	local head = corpse:FindFirstChild("Head")
+	if head then
+		local sound = Instance.new("Sound")
+		sound.SoundId = "rbxasset://sounds/ouch.ogg"
+		sound.Volume = 1
+		sound.Parent = head
+		sound:Play()
+	end
+	return corpse
+end
+
+local function kill(model)
+	if ashes[model] then
+		return
+	end
+	local humanoid = model:FindFirstChildOfClass("Humanoid")
+	if not humanoid or humanoid.Health <= 0 then
+		return
+	end
+	local record = { started = os.clock(), saved = {}, humanoid = humanoid, corpse = makeCorpse(model) }
+	for _, d in ipairs(model:GetDescendants()) do
+		if d:IsA("BasePart") or d:IsA("Decal") then
+			record.saved[d] = d.Transparency
+			d.Transparency = 1
+		end
+	end
+	record.display = humanoid.DisplayDistanceType
+	humanoid.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+	ashes[model] = record
+end
+
+local function updateAshes()
+	for model, record in pairs(ashes) do
+		if os.clock() - record.started > 5 then
+			restore(model)
+		end
+	end
+end
+
+local function setHidden(s, hidden)
+	if hidden then
+		for _, d in ipairs(s.character:GetDescendants()) do
+			if d:IsA("BasePart") or d:IsA("Decal") then
+				s.saved[d] = d.Transparency
+				d.Transparency = 1
+			end
+		end
+	else
+		for object, value in pairs(s.saved) do
+			object.Transparency = value
+		end
+		table.clear(s.saved)
+	end
+end
+
+local function lockWalk(s, locked)
+	local h = s.humanoid
+	if locked and not s.walk then
+		s.walk = { h.WalkSpeed, h.JumpPower, h.JumpHeight }
+		h.WalkSpeed, h.JumpPower, h.JumpHeight = 0, 0, 0
+	elseif not locked and s.walk then
+		h.WalkSpeed, h.JumpPower, h.JumpHeight = s.walk[1], s.walk[2], s.walk[3]
+		s.walk = nil
+	end
+end
+
+local function freeCamera(s)
+	local camera = Workspace.CurrentCamera
+	camera.CameraType = Enum.CameraType.Custom
+	camera.CameraSubject = s.humanoid
+end
+
+local function shot(position, focus)
+	local camera = Workspace.CurrentCamera
+	camera.CameraType = Enum.CameraType.Scriptable
+	camera.CFrame = CFrame.lookAt(position, focus)
+end
+
+local function flatten(vector, fallback)
+	local flat = vector * V(1, 0, 1)
+	return flat.Magnitude > 0.05 and flat.Unit or fallback
+end
+
+local function stopForces(s)
+	stopSound(s, "flySound")
+	if s.velocity then
+		s.velocity:Destroy()
+		s.align:Destroy()
+		s.velocity, s.align = nil, nil
+	end
+	s.humanoid.AutoRotate = true
+end
+
+local function startForces(s)
+	local velocity = Instance.new("LinearVelocity")
+	velocity.Attachment0 = s.rootAttachment
+	velocity.MaxForce = 1000000
+	velocity.VectorVelocity = V(0, 45, 0)
+	velocity.Parent = s.root
+	local align = Instance.new("AlignOrientation")
+	align.Mode = Enum.OrientationAlignmentMode.OneAttachment
+	align.Attachment0 = s.rootAttachment
+	align.MaxTorque = 1000000
+	align.Responsiveness = 35
+	align.CFrame = s.root.CFrame.Rotation
+	align.Parent = s.root
+	s.velocity, s.align = velocity, align
+	s.humanoid.AutoRotate = false
+end
+
+local function endLaser(s)
+	local data = s.laser
+	if not data then
+		return
+	end
+	for _, item in ipairs(s.eyes) do
+		item.eye.Transparency = 1
+		item.light.Enabled = false
+		for _, layer in ipairs(item.layers) do
+			layer.part.Transparency = 1
+		end
+	end
+	stopSound(s, "beamSound")
+	s.spot.Transparency = 1
+	s.impactLight.Enabled = false
+	s.sparks.Enabled = false
+	s.laser = nil
+	s.humanoid.CameraOffset = V(0, 0, 0)
+	data.bloom:Destroy()
+	crosshair.Visible = false
+	if s.mode == "idle" then
+		s.humanoid.AutoRotate = true
+	end
+end
+
+local function release()
+	local s = state
+	if not s then
+		return
+	end
+	state = nil
+	endLaser(s)
+	stopForces(s)
+	lockWalk(s, false)
+	setHidden(s, false)
+	if s.mode == "intro" then
+		s.root.Anchored = false
+		freeCamera(s)
+	end
+	for _, motor in pairs(s.motors) do
+		motor.Transform = CFrame.new()
+	end
+	for _, t in ipairs(s.thrusters) do
+		for _, attachment in ipairs(t.attachments) do
+			attachment:Destroy()
+		end
+		t.jet:Destroy()
+	end
+	s.rootAttachment:Destroy()
+	s.died:Disconnect()
+	s.folder:Destroy()
+	if gui then
+		gui.Enabled = false
+	end
+end
+
+local function bind(character, intro)
+	release()
+	local humanoid = character:WaitForChild("Humanoid", 10)
+	local root = character:WaitForChild("HumanoidRootPart", 10)
+	if not alive or not humanoid or not root or humanoid.Health <= 0 then
+		return
+	end
+	if humanoid.RigType ~= Enum.HumanoidRigType.R6 then
+		notify("R6 only")
+		return
+	end
+	local body = character:WaitForChild("Torso", 10)
+	local folder = Instance.new("Folder")
+	folder.Name = "HubFlyFX"
+	folder.Parent = Workspace
+	local rootAttachment = Instance.new("Attachment")
+	rootAttachment.Parent = root
+	local s = {
+		character = character,
+		humanoid = humanoid,
+		root = root,
+		torso = body,
+		head = character:WaitForChild("Head", 10),
+		folder = folder,
+		rootAttachment = rootAttachment,
+		motors = {
+			Torso = root:WaitForChild("RootJoint", 10),
+			Head = body:WaitForChild("Neck", 10),
+			RightArm = body:WaitForChild("Right Shoulder", 10),
+			LeftArm = body:WaitForChild("Left Shoulder", 10),
+			RightLeg = body:WaitForChild("Right Hip", 10),
+			LeftLeg = body:WaitForChild("Left Hip", 10),
+		},
+		thrusters = {
+			thruster(character:WaitForChild("Right Arm", 10), folder),
+			thruster(character:WaitForChild("Left Arm", 10), folder),
+		},
+		eyes = {},
+		current = table.clone(POSES.stand),
+		saved = {},
+		weight = 0,
+		height = 0,
+		pitch = 0,
+		mode = "idle",
+		started = os.clock(),
+	}
+	for _, x in ipairs({ -0.22, 0.22 }) do
+		local eye = part(folder, RED, V(0.26, 0.16, 0.08))
+		local layers = {}
+		for _, spec in ipairs({
+			{ Color3.fromRGB(255, 225, 225), 0.14, 0 },
+			{ RED, 0.36, 0.45 },
+			{ Color3.fromRGB(255, 0, 0), 0.7, 0.82 },
+		}) do
+			local beam = part(folder, spec[1], V(1, spec[2], spec[2]))
+			beam.Shape = Enum.PartType.Cylinder
+			table.insert(layers, { part = beam, width = spec[2], clear = spec[3] })
+		end
+		table.insert(s.eyes, { x = x, eye = eye, light = light(eye, RED, 9, 5), layers = layers })
+	end
+	s.spot = part(folder, RED, V(2, 2, 2))
+	s.spot.Shape = Enum.PartType.Ball
+	s.impactLight = light(s.spot, RED, 20, 6)
+	s.sparks = emitter(s.spot, SPARK, Color3.fromRGB(255, 220, 180), RED, 0.8, 0.5, 22, 120)
+	s.sparks.SpreadAngle = Vector2.new(180, 180)
+	s.died = humanoid.Died:Connect(release)
+	if intro then
+		s.mode = "intro"
+		s.base = root.Position
+		s.look = flatten(root.CFrame.LookVector, V(0, 0, -1))
+		root.Anchored = true
+		setHidden(s, true)
+	else
+		gui.Enabled = true
+	end
+	state = s
+end
+
+local function toggleFly()
+	local s = state
+	if not s or s.laser then
+		return
+	end
+	if s.mode == "idle" then
+		s.mode, s.started = "charge", os.clock()
+		play(s, "CHARGE")
+		lockWalk(s, true)
+	elseif s.mode == "fly" then
+		s.mode, s.started = "land", os.clock()
+		lockWalk(s, true)
+		setThrusters(s, true)
+	end
+end
+
+local function aim(s)
+	local camera = Workspace.CurrentCamera
+	local origin, look = camera.CFrame.Position, camera.CFrame.LookVector
+	local start = origin + look * math.max((s.head.Position - origin):Dot(look), 0)
+	local hit = Workspace:Raycast(start, look * 600, filter(s))
+	return hit and hit.Position or start + look * 600
+end
+
+local function fireLaser()
+	local s = state
+	if not s or s.laser or (s.mode ~= "idle" and s.mode ~= "fly") then
+		return
+	end
+	local victims = {}
+	for _, d in ipairs(Workspace:GetDescendants()) do
+		if d:IsA("Humanoid") and d.Parent ~= s.character and not corpses[d.Parent] then
+			table.insert(victims, d.Parent)
+		end
+	end
+	local bloom = Instance.new("BloomEffect")
+	bloom.Intensity = 1
+	bloom.Size = 28
+	bloom.Threshold = 0.9
+	bloom.Parent = Lighting
+	local target = aim(s)
+	local face = flatten(target - s.head.Position, flatten(s.root.CFrame.LookVector, V(0, 0, -1)))
+	s.laser = { started = os.clock(), target = target, face = face, victims = victims, bloom = bloom }
+	s.humanoid.AutoRotate = false
+	crosshair.Visible = true
+	play(s, "CHARGE")
+end
+
+local function updateIntro(s, t)
+	local look, base = s.look, s.base
+	local side = look:Cross(V(0, 1, 0))
+	if t < 1 then
+		s.height = 60
+		shot(base + look * 14 + V(0, 1, 0), base + V(0, t * 8, 0))
+		return
+	end
+	if s.hiddenDone ~= true then
+		s.hiddenDone = true
+		setHidden(s, false)
+		setThrusters(s, true)
+		s.fallSound = play(s, "APPEAR")
+	end
+	local fall = math.clamp((t - 1) / 3.2, 0, 1)
+	s.height = 60 * (1 - fall) ^ 2.2
+	local body = base + V(0, s.height, 0)
+	if t < 2.4 then
+		shot(base + look * 13 + side * 4 + V(0, -1.5, 0), body)
+	elseif t < 3.4 then
+		shot(body + side * 9 + look * 3 + V(0, 0.5, 0), body)
+	else
+		local k = math.clamp((t - 4.8) / 1.6, 0, 1)
+		shot(base + look * (8 + k * 5) + side * (6 - k * 5) + V(0, k * 2.5, 0), body - V(0, 0.8 * (1 - k), 0))
+	end
+	if t >= 4.2 and not s.landed then
+		s.landed = true
+		stopSound(s, "fallSound")
+		play(s, "IMPACT")
+		setThrusters(s, false)
+		dust(base - V(0, 2.8, 0))
+	end
+	if t >= 6.4 then
+		s.mode = "idle"
+		s.height = 0
+		s.root.Anchored = false
+		Workspace.CurrentCamera.CFrame = CFrame.lookAt(base - look * 12 + V(0, 5, 0), base + V(0, 1.5, 0))
+		freeCamera(s)
+		gui.Enabled = true
+	end
+end
+
+local function updateCharge(s, t)
+	local size = 0.3 + math.clamp(t / 0.7, 0, 1) * 1.3
+	local throw = math.clamp((t - 0.75) / 0.2, 0, 1)
+	for _, item in ipairs(s.thrusters) do
+		if t < 0.95 then
+			local hand = (item.arm.CFrame * CFrame.new(0, -1.4, 0)).Position
+			local ground = V(hand.X, s.root.Position.Y - 2.8, hand.Z)
+			item.ball.Size = V(size, size, size)
+			item.ball.Position = hand:Lerp(ground, throw)
+			item.ball.Transparency = 0.1
+			item.spark.Enabled = true
+			item.light.Enabled = true
+		else
+			item.ball.Transparency = 1
+			item.spark.Enabled = false
+		end
+	end
+	if t >= 0.95 and not s.velocity then
+		setThrusters(s, true)
+		dust(s.root.Position - V(0, 2.8, 0))
+		startForces(s)
+		play(s, "TAKEOFF")
+		s.flySound = play(s, "FLY", true)
+	end
+	if t >= 1.45 then
+		s.mode = "fly"
+		lockWalk(s, false)
+	end
+end
+
+local function updateFlight(s)
+	local look = Workspace.CurrentCamera.CFrame.LookVector
+	local flat = flatten(look, flatten(s.root.CFrame.LookVector, V(0, 0, -1)))
+	local move = s.humanoid.MoveDirection
+	local forward = move:Dot(flat)
+	s.diving = false
+	local pitch = math.asin(math.clamp(look.Y + 0.28, -1, 1))
+	if math.abs(pitch) < math.rad(10) then
+		pitch = 0
+	end
+	s.pitch = math.deg(pitch)
+	if move.Magnitude > 0.1 then
+		local ahead = flat
+		if forward > 0 then
+			ahead = flat * math.cos(pitch) + V(0, math.sin(pitch), 0)
+		end
+		s.velocity.VectorVelocity = (ahead * forward + (move - flat * forward)) * FLY_SPEED
+		s.diving = forward > 0.3
+	else
+		s.velocity.VectorVelocity = V(0, math.sin(os.clock() * 2.5) * 1.5, 0)
+	end
+	s.align.CFrame = CFrame.lookAt(V(0, 0, 0), s.laser and s.laser.face or flat)
+	if s.flySound then
+		s.flySound.PlaybackSpeed = s.diving and 1.4 or 1
+	end
+end
+
+local function updateLand(s, t)
+	local position = s.root.Position
+	local params = filter(s)
+	params.RespectCanCollide = true
+	local hit = Workspace:Raycast(position, V(0, -600, 0), params)
+	local gap = hit and position.Y - hit.Position.Y - 3
+	s.velocity.VectorVelocity = V(0, -math.clamp(gap and gap * 4 or 45, 8, 55), 0)
+	if (gap and gap <= 0.2) or t > 8 then
+		local face = flatten(s.root.CFrame.LookVector, V(0, 0, -1))
+		stopForces(s)
+		setThrusters(s, false)
+		if hit and gap <= 1 then
+			local stand = V(position.X, hit.Position.Y + 3, position.Z)
+			s.root.CFrame = CFrame.lookAt(stand, stand + face)
+			dust(hit.Position)
+			play(s, "LAND")
+		end
+		s.root.AssemblyLinearVelocity = V(0, 0, 0)
+		s.mode, s.started = "settle", os.clock()
+	end
+end
+
+local function segmentDistance(point, a, b)
+	local ab = b - a
+	local k = math.clamp((point - a):Dot(ab) / math.max(ab:Dot(ab), 0.001), 0, 1)
+	return (point - (a + ab * k)).Magnitude
+end
+
+local function updateLaser(s)
+	local data = s.laser
+	local t = os.clock() - data.started
+	if t >= 3.5 then
+		endLaser(s)
+		return
+	end
+	data.target = aim(s)
+	local target = data.target
+	local headCF = s.head.CFrame
+	data.face = flatten(target - headCF.Position, data.face)
+	if s.mode == "idle" then
+		local position = s.root.Position
+		s.root.CFrame = CFrame.lookAt(position, position + data.face)
+	end
+	s.humanoid.CameraOffset = V(2.5, 1, 0) * math.clamp(t / 0.35, 0, 1)
+	local grow = math.clamp(t / 0.5, 0, 1)
+	local reach = math.clamp((t - 0.5) / 0.12, 0, 1)
+	for _, item in ipairs(s.eyes) do
+		local eyeCF = headCF * CFrame.new(item.x, 0.12, -0.62)
+		item.eye.CFrame = eyeCF
+		item.eye.Transparency = 1 - grow
+		item.light.Enabled = true
+		if reach > 0 then
+			local from = eyeCF.Position
+			local to = from:Lerp(target, reach)
+			local middle = (from + to) / 2
+			local pulse = 1 + math.sin(t * 55) * 0.14
+			for _, layer in ipairs(item.layers) do
+				layer.part.Size = V((to - from).Magnitude, layer.width * pulse, layer.width * pulse)
+				layer.part.CFrame = CFrame.lookAt(middle, to) * CFrame.Angles(0, math.rad(90), 0)
+				layer.part.Transparency = layer.clear
+			end
+		end
+	end
+	if reach < 1 then
+		return
+	end
+	local pulse = 2.2 + math.sin(t * 40) * 0.6
+	s.spot.Size = V(pulse, pulse, pulse)
+	s.spot.Position = target
+	s.spot.Transparency = 0.2
+	if not s.beamSound then
+		s.beamSound = play(s, "LASER", true)
+	end
+	s.impactLight.Enabled = true
+	s.sparks.Enabled = true
+	for _, model in ipairs(data.victims) do
+		local body = model:FindFirstChild("HumanoidRootPart") or model:FindFirstChild("Torso")
+		if body and segmentDistance(body.Position, headCF.Position, target) < 2.8 then
+			kill(model)
+		end
+	end
+end
+
+connect(RunService.Stepped, function(_, dt)
+	local s = state
+	if not s then
+		return
+	end
+	local t = os.clock() - s.started
+	local pose, rate, active = POSES.stand, 10, false
+	if s.mode == "intro" then
+		active = true
+		if t < 4.05 then
+			pose = POSES.hover
+		elseif t < 4.75 then
+			pose, rate = POSES.kneel, 24
+		elseif t < 5.6 then
+			pose, rate = POSES.rise, 9
+		else
+			rate = 8
+		end
+	elseif s.mode == "charge" then
+		active = true
+		if t < 0.75 then
+			pose = POSES.charge
+		else
+			pose, rate = POSES.push, 22
+		end
+	elseif s.mode == "fly" then
+		active = true
+		pose, rate = s.diving and divePose(s.pitch) or hoverPose(s.pitch), 8
+	elseif s.mode == "land" then
+		active = true
+		pose = POSES.hover
+	elseif s.mode == "settle" then
+		active = t < 1.5
+		pose, rate = t < 0.7 and POSES.kneel or POSES.rise, t < 0.7 and 24 or 9
+		if t >= 1.8 then
+			s.mode = "idle"
+			lockWalk(s, false)
+		end
+	end
+	if s.laser then
+		active = true
+		local direction = (s.laser.target - s.head.Position).Unit
+		local flying = s.mode == "fly"
+		local base, tilt = POSES.stand, 0
+		if flying then
+			if s.diving then
+				base, tilt = divePose(s.pitch), diveTilt(s.pitch)
+			else
+				base, tilt = hoverPose(s.pitch), 4 + s.pitch * 0.35
+			end
+		end
+		local pitch = math.clamp(math.deg(math.asin(math.clamp(direction.Y, -1, 1))) - tilt, -60, 88)
+		if flying then
+			base.Head = head(pitch, 0, 0)
+			pose = base
+		else
+			pose = laserPose(base, pitch)
+		end
+		rate = 9
+	end
+	local walking = s.laser and s.mode == "idle" and s.humanoid.MoveDirection.Magnitude > 0.1
+	s.weight = math.clamp(s.weight + (active and dt * 6 or -dt * 4), 0, 1)
+	if s.weight <= 0 and not s.writing then
+		return
+	end
+	s.writing = s.weight > 0
+	local alpha = 1 - math.exp(-dt * rate)
+	for name, motor in pairs(s.motors) do
+		s.current[name] = s.current[name]:Lerp(pose[name], alpha)
+		local desired = s.current[name]
+		if name == "Torso" then
+			desired = CFrame.new(0, s.height, 0) * desired
+		end
+		local transform = motor.C0:Inverse() * desired * motor.C1
+		if not (walking and (name == "RightLeg" or name == "LeftLeg")) then
+			motor.Transform = s.writing and CFrame.new():Lerp(transform, s.weight) or CFrame.new()
+		end
+	end
+end)
+
+RunService:BindToRenderStep("HubFly", Enum.RenderPriority.Camera.Value + 1, function()
+	updateAshes()
+	local s = state
+	if not s then
+		return
+	end
+	local t = os.clock() - s.started
+	if s.mode == "intro" then
+		updateIntro(s, t)
+	elseif s.mode == "charge" then
+		updateCharge(s, t)
+	elseif s.mode == "fly" then
+		updateFlight(s)
+	elseif s.mode == "land" then
+		updateLand(s, t)
+	end
+	if s.velocity then
+		for _, item in ipairs(s.thrusters) do
+			if s.mode ~= "charge" then
+				item.ball.CFrame = item.arm.CFrame * CFrame.new(0, -1.3, 0)
+			end
+		end
+	end
+	if s.laser then
+		updateLaser(s)
+	end
+end)
+
+local function button(label, offset, callback)
+	local b = Instance.new("TextButton")
+	b.AnchorPoint = Vector2.new(1, 0.5)
+	b.Position = UDim2.new(1, -18, 0.5, offset)
+	b.Size = UDim2.fromOffset(62, 62)
+	b.BackgroundColor3 = Color3.fromRGB(120, 120, 120)
+	b.BackgroundTransparency = 0.5
+	b.TextColor3 = Color3.new(1, 1, 1)
+	b.Font = Enum.Font.GothamBold
+	b.TextSize = 15
+	b.Text = label
+	b.Parent = gui
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(1, 0)
+	corner.Parent = b
+	connect(b.Activated, callback)
+end
+
+gui = Instance.new("ScreenGui")
+gui.Name = "HubFlyButtons"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.Enabled = false
+gui.Parent = playerGui
+crosshair = Instance.new("Frame")
+crosshair.AnchorPoint = Vector2.new(0.5, 0.5)
+crosshair.Position = UDim2.fromScale(0.5, 0.5)
+crosshair.Size = UDim2.fromOffset(8, 8)
+crosshair.BackgroundColor3 = RED
+crosshair.BorderSizePixel = 0
+crosshair.Visible = false
+crosshair.Parent = gui
+local round = Instance.new("UICorner")
+round.CornerRadius = UDim.new(1, 0)
+round.Parent = crosshair
+button("Fly", -40, toggleFly)
+button("Laser", 40, fireLaser)
+
+shared.HubFlyUnload = function()
+	alive = false
+	release()
+	for model in pairs(ashes) do
+		restore(model)
+	end
+	for _, connection in ipairs(connections) do
+		connection:Disconnect()
+	end
+	RunService:UnbindFromRenderStep("HubFly")
+	gui:Destroy()
+end
+
+task.spawn(function()
+	notify("Script animation R6 load...")
+	task.wait(5)
+	if not alive then
+		return
+	end
+	notify("Script created by HubLoader")
+	connect(player.CharacterAdded, function(character)
+		task.wait(1)
+		if alive and player.Character == character then
+			bind(character, false)
+		end
+	end)
+	bind(player.Character or player.CharacterAdded:Wait(), true)
+end)
